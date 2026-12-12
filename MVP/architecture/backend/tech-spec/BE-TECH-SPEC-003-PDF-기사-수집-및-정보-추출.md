@@ -57,6 +57,8 @@ PDF와 기사 원본을 보존하고 Gemini 분석으로 관측 후보와 Eviden
 
 ### 3.1 구성
 
+아래 흐름과 §4의 구성 요소는 PDF·기사 연동 목표임. 현재 `JobDefinition`에는 두 원천이 없고, Scheduler는 예정 회차만 시작함. §4의 재시도 트리거는 향후 연결할 책임임. 그림에서 가격 집계로 넘어갈 때는 004 §3.4의 전체 종료 조건을 먼저 확인함. 공통 실행 경로는 [001 §2·3](BE-TECH-SPEC-001-데이터-수집-정규화-검증.md) 참조.
+
 ```mermaid
 
 flowchart TD
@@ -109,8 +111,7 @@ flowchart TD
 
 | 단위        | 의미와 완료 기준                                                                          |
 | ----------- | ----------------------------------------------------------------------------------------- |
-| Batch       | 한 번의 통합 실행 회차. `execution_key`로 중복 시작 방지                                  |
-| Job         | 수집 유형·기관·데이터셋별 실행. `execution_key`에 batch_id 포함                           |
+| Job | 발간물·기사 수집을 원천별로 분리하고 관련 분석까지 집계함 |
 | Request     | 목록 한 페이지, 문서 하나, 기사 하나 등 독립 재시도 단위. 같은 요청 재시도는 기존 ID 사용 |
 | Source      | 확보한 원본 버전. 같은 요청에서 원본 여러 개 또는 0개 가능                                |
 | AnalysisRun | 하나의 원본과 모델·프롬프트·스키마 설정에 대한 분석 실행. 수집 Request와 별도 재시도      |
@@ -119,11 +120,7 @@ flowchart TD
 
 Request의 SUCCEEDED는 원본 확보 성공이다. 분석 실패 때문에 원본을 다시 다운로드하지 않는다. Job 종료 집계에는 그 Job의 Source에 연결된 AnalysisRun도 포함한다.
 
-배치 실행 기한 내 완료되지 않은 재시도 작업은 현재 실행에서 최종 상태로 정리한다. 이번 Job/Batch는 성공 결과가 있으면 PARTIAL_SUCCESS, 없으면 FAILED로 종료한다. 다음 일일 통합 배치가 이전 배치를 `CANCELLED` 처리하면 해당 배치의 미완료 Request는 재실행하지 않고 미완료 AnalysisRun은 `CANCELLED`로 종료해 같은 행을 재실행하지 않는다.
-
-이미 정상 저장된 Source·Observation·Evidence와 성공한 동일 설정의 분석 결과는 다음 배치에서 재사용한다. 새 AnalysisRun은 같은 설정의 이전 실행이 없거나 상위 배치 취소로 이전 실행이 `CANCELLED`된 경우에만 새 배치 소유로 등록한다.
-
-결과 반영 시 부모 배치 상태와 현재 lease 소유권을 확인한다.
+Job을 닫기 전 탐색·다운로드 등록을 마감하고 미완료 요청과 분석을 검사해야 함. 현재 Job 완료 경로에 이 검사는 없음. 회차 종료는 001 §8, 분석 취소·재사용은 아래 §8.2 적용.
 
 ## 4 모듈과 구현 계약
 
@@ -365,14 +362,9 @@ PDF 위치는 표지 포함 물리 페이지를 1부터 센다. 기사 문단/�
 
 ### 7.1 처리 키
 
+Batch·Job·Request 키는 001 §2.2·8.2 적용. 목록과 다운로드를 구분할 단계, 탐색 조건·페이지 또는 문서 식별자를 `request_params`에 넣음. 단계는 별도로 해시되지 않음. 탐색 요청 ID를 넣으면 이 값도 식별 조건에 포함됨.
+
 ```text
-
-Batch.execution_key = H(스케줄 이름, 예정 회차, 실행 목적)
-
-Job.execution_key = H(batch_id, collection_type, provider, dataset, 작업 범위)
-
-Request.request_key = H(job_id, 단계, 실제 요청 조건)
-
 Source unique = (source_key, content_hash)
 
 Analysis.idempotency_key = owner_kind + ":" + execution_owner_id + ":" +
@@ -395,7 +387,7 @@ Observation.dedupe_fingerprint =
 
 성공 결과 재사용은 idempotency_key와 분리한다. 같은 Source·내용 해시·모델·프롬프트·스키마의 SUCCEEDED AnalysisRun이 있으면 그 결과와 저장된 Observation·Evidence를 재사용하고 새 실행을 만들지 않는다.
 
-이는 별도 컬럼이나 유일 키가 아니라 기존 행을 조회하는 기준이다. 같은 배치·같은 소유자·같은 설정의 재등록은 기존 실행을 찾는다. 새 배치 소유의 새 AnalysisRun은 이전 실행이 없거나, 이전 실행이 상위 배치 취소로 `CANCELLED`된 경우에 등록한다.
+이는 별도 컬럼이나 유일 키가 아니라 기존 행을 조회하는 기준이다. 같은 배치·같은 소유자·같은 설정의 재등록은 기존 실행을 찾는다. 새 배치 소유의 새 AnalysisRun은 이전 실행이 없거나, 이전 실행이 상위 배치 취소로 `CANCELED`된 경우에 등록한다.
 
 `REVIEW`와 `FAILED_PERMANENT`는 기존 오류 처리 정책에 따라 자동 재실행하지 않는다. 뉴스 실행은 새 배치의 DOCUMENT_EXTRACTION_BATCH를 extraction_batch_id로 참조한다.
 
@@ -415,11 +407,12 @@ Observation.dedupe_fingerprint =
 
 ### 8.1 상태
 
+Batch·Job·Request 전이와 잠금 순서는 001 §8 적용. 저장 권한 제외는 Request 점유 전에 판정함. `EXCLUDED_BY_POLICY`는 `PENDING`에서만 허용함. 분석 전용 Lease 연장과 아래 점유 방식은 공통 Request 구현에 적용된 기능이 아님.
+
 | 대상                 | 정상 경로                               | 실패 또는 기타 경로                                           |
 | -------------------- | --------------------------------------- | ------------------------------------------------------------- |
-| Batch / Job          | PENDING → RUNNING → SUCCEEDED           | PARTIAL_SUCCESS, FAILED 또는 다음 배치 시작 시 CANCELLED     |
-| Request              | PENDING → RUNNING → SUCCEEDED / NO_DATA | RETRY_PENDING → RUNNING, EXCLUDED_BY_POLICY, FAILED_PERMANENT |
-| AnalysisRun          | PENDING → RUNNING → SUCCEEDED           | RETRY_PENDING → RUNNING, REVIEW, FAILED_PERMANENT, CANCELLED  |
+| ExtractionBatch | PENDING → RUNNING → SUCCEEDED | PARTIAL_SUCCESS, FAILED, CANCELED |
+| AnalysisRun          | PENDING → RUNNING → SUCCEEDED           | RETRY_PENDING → RUNNING, REVIEW, FAILED_PERMANENT, CANCELED  |
 | PriceInsightSnapshot | 본 문서 관리 대상 아님                  | 생성·검증·게시 상태는 BE-TECH-SPEC-004 적용                   |
 
 정상 0건은 NO_DATA이며 장애가 아니다. 수집 원문 안에 유효 관측이 없다는 이유만으로 다운로드 Request를 실패시키지 않는다. 관측 INVALID와 네트워크 실패도 구분한다. 완성된 과거 분석 결과는 다른 설정의 새 분석 실패로 무효화하지 않는다.
@@ -428,10 +421,9 @@ Observation.dedupe_fingerprint =
 
 | 경계      | 함께 반영할 작업                                                   |
 | --------- | ------------------------------------------------------------------ |
-| 배치 준비 | 고유 실행 키 확보, Job과 초기 Request 생성                         |
-| 목록 처리 | 발견한 후속 Request 등록과 목록 Request 완료                       |
-| 원본 반영 | Source UPSERT, Request 수집 결과, 허용된 분석 실행 등록            |
-| 점유      | 대기 작업 SELECT FOR UPDATE SKIP LOCKED, attempt 증가, lease 발급  |
+| 문서 준비 | 초기 탐색 요청은 Job과 함께 등록하는 것이 목표임. 현재 준비는 Job 등록까지임 |
+| 목록·원본 | 001 §8.3에 따라 목록 완료와 후속 등록을 묶음. 원본 반영 시 허용된 분석만 함께 등록함 |
+| 분석 점유 | AnalysisRun에 SELECT FOR UPDATE SKIP LOCKED, 시도 증가·Lease 발급을 적용할 계획임 |
 | 분석 성공 | 관측·상세·Evidence·연결·이슈, response_ref, 분석 완료 상태         |
 | 분석 실패 | 현재 점유 확인, error_code, 다음 시각 또는 최종 상태               |
 | 검증 변경 | 현재 상태와 이슈 해결 상태를 함께 갱신하고 영향 조회 대상으로 노출 |
@@ -442,9 +434,9 @@ Observation.dedupe_fingerprint =
 
 어느 조건이든 충족하지 않으면 지연 결과를 저장하지 않는다. 처리에 긴 시간이 필요하면 같은 토큰으로 lease를 연장하되, 연장 실패 후에는 결과를 반영하지 않는다. 만료된 작업을 현재 활성 배치 안에서 회수할 때 새 토큰을 발급하고 이전 실행의 응답은 차단한다.
 
-배치 취소 트랜잭션은 PENDING·RUNNING·RETRY_PENDING AnalysisRun 및 PENDING·RUNNING ExtractionBatch를 CANCELLED로 전이하고 error_code를 `PARENT_BATCH_CANCELLED`로 기록하며, AnalysisRun의 lease_token·lease_until·next_attempt_at을 비워 늦은 결과와 재점유를 차단한다.
+배치 취소 트랜잭션은 PENDING·RUNNING·RETRY_PENDING AnalysisRun 및 PENDING·RUNNING ExtractionBatch를 CANCELED로 전이하고 error_code를 `PARENT_BATCH_CANCELLED`로 기록하며, AnalysisRun의 lease_token·lease_until·next_attempt_at을 비워 늦은 결과와 재점유를 차단한다.
 
-취소된 AnalysisRun 행은 재실행하지 않는다. 다음 배치는 SUCCEEDED 결과를 재사용하고, 같은 설정의 이전 실행이 없거나 상위 배치 취소로 이전 실행이 CANCELLED된 경우에만 새 실행 소유자의 멱등 키로 새 AnalysisRun을 등록한다.
+취소된 AnalysisRun 행은 재실행하지 않는다. 다음 배치는 SUCCEEDED 결과를 재사용하고, 같은 설정의 이전 실행이 없거나 상위 배치 취소로 이전 실행이 CANCELED된 경우에만 새 실행 소유자의 멱등 키로 새 AnalysisRun을 등록한다.
 
 REVIEW·FAILED_PERMANENT는 자동 재실행하지 않는다. 외부 API 정확히 한 번 호출은 보장하지 않으며, 고유키와 점유 검증으로 DB 중복 반영을 방지한다.
 
@@ -779,7 +771,7 @@ ALTER TABLE validation_issue
 
 ### 11.1 실행 기본안
 
-아래 수치는 003 재작성본의 초기 구현 제안이며 운영 검증값이 아니다. 정책을 변경하면 retry_policy_key의 버전을 바꾸고 이미 실행 중인 요청은 해당 요청의 고정 정책으로 처리한다.
+아래는 문서 수집·분석의 초기 제안임. 공통 Request는 정책 키 저장과 재예약을 지원함. 아래 수치의 자동 적용·실행은 미구현임. 정책 변경 시 retry_policy_key 버전을 올리고 진행 중인 요청에는 기존 버전을 유지함.
 
 | 항목                             | 초기 구현 제안                                                             |
 | -------------------------------- | -------------------------------------------------------------------------- |
@@ -891,13 +883,7 @@ MVP는 단일 실행 인스턴스를 기본으로 한다. 필요 시 요청 크�
 
 확인할 지표는 원천별 발견/보존/분석 성공·실패 수, 정상 0건, 정책 제외, 큐 대기·처리 시간, 재시도·429, lease 회수, REVIEW/INVALID, 중복 차단, R2 미참조 객체, 문서별 추출 결과와 부분 실패 수다. 지표는 관측 시스템에서 관리하며 승인 ERD에 통계 컬럼을 추가하지 않는다.
 
-현재 배치 실행 중에는 만료된 RUNNING 작업을 회수해 제한된 재시도를 수행한다. 배치 실행 기한 내 완료되지 않은 재시도 작업은 현재 실행에서 최종 상태로 정리한다. 새 일일 통합 배치가 시작되면 이전 배치를 취소하는 트랜잭션에서 미완료 AnalysisRun과 활성 DOCUMENT_EXTRACTION_BATCH를 `CANCELLED`로 전이하고 lease를 무효화한다.
-
-이전 AnalysisRun 행은 재실행하지 않는다. 다음 배치는 정상 저장된 Source·Observation·Evidence를 재사용하고 같은 설정의 성공 AnalysisRun이 있으면 해당 결과를 재사용한다.
-
-이전 실행이 없거나 상위 배치 취소로 CANCELLED된 경우에만 PDF는 새 CollectionBatch 소유 키, 뉴스는 새 DOCUMENT_EXTRACTION_BATCH 소유 키로 별도 AnalysisRun을 등록한다.
-
-REVIEW·FAILED_PERMANENT는 자동 재실행하지 않는다. 결과 반영 시 부모 배치 상태와 현재 lease 소유권을 확인하므로 취소된 실행의 늦은 응답은 저장하지 않는다. R2·DB 불일치는 해시와 참조를 기준으로 조정한다.
+자동 복구는 목표임. 활성 회차의 요청 회수·기한 처리는 001 §9.1 적용. 분석 취소와 재사용은 §8.2 적용. PDF는 새 CollectionBatch, 뉴스는 새 DOCUMENT_EXTRACTION_BATCH를 실행 소유자로 사용함. R2·DB 불일치는 해시와 참조를 기준으로 조정함.
 
 ## 12 구현 인수 기준
 
@@ -905,7 +891,7 @@ REVIEW·FAILED_PERMANENT는 자동 재실행하지 않는다. 결과 반영 시 
 
 | 시나리오                       | 기대 결과                                         |
 | ------------------------------ | ------------------------------------------------- |
-| 같은 배치·Job·Request 재기동   | 고유키로 기존 작업을 찾고 중복 저장하지 않음      |
+| 목록 처리 중 후속 등록 실패 | 목록 완료도 롤백. 재시작 시 같은 조건의 다운로드 중복 등록 방지 |
 | 정상 0건 또는 변경 없는 자료   | 수집 성공/NO_DATA와 기존 원본·관측 보존           |
 | 같은 URL의 변경 PDF            | 새 Source 버전과 필요한 분석만 생성               |
 | 원본 저장 성공 후 DB 실패      | 같은 객체 참조로 복구, 정상 원본 유실 없음        |
@@ -920,7 +906,7 @@ REVIEW·FAILED_PERMANENT는 자동 재실행하지 않는다. 결과 반영 시 
 | 분석 응답 성공이나 인용 불일치 | REVIEW/INVALID로 보존, 자동 PASS 금지             |
 | PDF 개별 분석 실패             | PDF 원본 보존, 실패 분석만 재시도                 |
 | 뉴스 플랫폼 내 기사 15건 초과  | 상한 내 기사만 해당 추출 배치에 등록              |
-| 취소된 배치에서 분석 미완료    | 기존 실행은 CANCELLED, 새 배치 소유 AnalysisRun 등록 |
+| 취소된 배치에서 분석 미완료    | 기존 실행은 CANCELED, 동일 설정 성공본이 없으면 새 소유자로 등록 |
 | 이전 배치의 동일 설정 분석 성공 | Observation·Evidence와 성공 분석 결과 재사용       |
 | DB/DTO 스키마 확인             | 토큰 사용량 컬럼과 제거한 상세/예산 테이블 없음   |
 

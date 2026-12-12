@@ -49,24 +49,28 @@
 
 ## 2. 전체 실행 아키텍처
 
+아래는 게시 연동 목표임. 현재 수집 실행 경로와 연결 범위는 [001 §1~3](BE-TECH-SPEC-001-데이터-수집-정규화-검증.md)에 따름.
+
 ```mermaid
 flowchart TD
-    A["일일 통합 배치 시작"] --> B["공공 API·PDF·뉴스 처리"]
-    B --> C["원천 작업 최종 종료 Barrier"]
-    C --> D["월간·반월 가격 집계 확인"]
-    D --> E["Insight 대상 Key 고정"]
-    E --> F{"모든 대상 가격 적격?"}
-    F -->|NO| X["배치 FAILED<br/>이전 게시 유지"]
-    F -->|YES| G["가격·Evidence 입력 구성"]
+    A["Batch 시작 · 영업일과 어종 확정"] --> E["월간·반월 Key 검증 · 대상 객체 고정"]
+    E --> B["공공 API·PDF·뉴스 처리"]
+    B --> C["등록 마감 · 수집과 추출 최종 종료 확인"]
+    C --> D["월간·반월 가격 집계"]
+    D --> F{"고정한 모든 대상의 가격 적격?"}
+    F -->|아니오| X["전체 배치 실패 · 이전 게시 유지"]
+    F -->|예| G["가격·Evidence 입력 구성"]
     G --> H["불변 Snapshot 저장"]
     H --> I["Gemini 또는 PRICE_ONLY"]
     I --> J["출력 검증·재시도"]
     J --> K{"전체 대상 GENERATED?"}
-    K -->|YES| L["원자적 게시"]
-    K -->|NO·최종 실패| X
+    K -->|예| L["원자적 게시"]
+    K -->|최종 실패| X
 ```
 
 ### 주요 컴포넌트
+
+아래 명칭은 설계상 책임을 나타냄. `DailyBatchCoordinator`와 `InsightTargetResolver`는 현재 운영 구현체가 아님.
 
 | 컴포넌트                       | 책임                                |
 | ------------------------------ | ----------------------------------- |
@@ -89,42 +93,18 @@ Spring Boot 단일 애플리케이션, PostgreSQL 상태 관리 및 제한된 �
 
 ### 3.1 실행 시간
 
-- 기본 스케줄: 매일 06:00
-- 시간대: `Asia/Seoul`
-- 배치 실행일: 스케줄러가 전달하는 영업일
-- 배치 중복 방지: `COLLECTION_BATCH.execution_key`
-- 활성 통합 배치: 최대 1개
-
-```java
-@Scheduled(
-    cron = "0 0 6 * * *",
-    zone = "Asia/Seoul"
-)
-public void executeDailyBatch() {
-    LocalDate businessDate =
-        LocalDate.now(ZoneId.of("Asia/Seoul"));
-
-    coordinator.start(businessDate);
-}
-```
-
-실제 실행에서는 예정된 영업일을 명시적으로 전달한다. 수동 재실행이 필요할 경우 `LocalDate.now()`가 아닌 지정 영업일을 사용할 수 있어야 한다.
+예정 회차 계산과 실행 키는 001 §2 적용. `scheduledAt`을 `Asia/Seoul` 날짜로 변환한 값을 영업일로 사용함. 지연 실행 시 실제 기동일로 다시 계산하지 않음. 수동 재실행을 지원할 때도 지정 영업일을 유지해야 함.
 
 ### 3.2 시작 트랜잭션
 
-새 배치 시작은 단일 DB 잠금 아래 다음 순서로 처리한다.
+**현재** — 001 §8.3의 준비 트랜잭션에서 Batch 시작과 함께 전달받은 목록을 저장함. 같은 회차의 중복 점유는 차단함. 서로 다른 회차의 활성 Batch를 하나로 제한하는 전역 잠금·자동 교체는 미구현임.
 
-1. 스케줄 실행에 대한 전역 잠금 획득
-2. 동일 실행 키의 배치 존재 여부 확인
-3. 이전 활성 통합 배치가 있으면 `CANCELLED`로 종료
-4. 기존 배치의 Worker가 더 이상 결과를 확정하지 못하도록 실행 상태 변경
-5. 새 `COLLECTION_BATCH` 생성
-6. 제공 대상 어종 및 실행일 고정
-7. 트랜잭션 커밋
+**목표** — 활성 통합 배치는 최대 하나임. 001 §9.1의 회차 교체와 아래 작업을 하나의 시작 트랜잭션에서 처리함.
 
-새 배치 등록 후 수집 작업 실행은 별도의 트랜잭션에서 시작한다.
-
-동일 영업일의 중복 스케줄 호출은 기존 배치를 무조건 취소하거나 추가 배치를 생성하지 않는다.
+1. 전역 잠금 아래 같은 실행 키면 새 작업을 시작하지 않고 기존 배치도 취소하지 않음.
+2. 다른 회차의 이전 활성 배치가 있으면 `CANCELED` 처리하고 기존 Worker의 결과 반영을 차단함.
+3. 새 Batch 시작 시 §4.4의 영업일·어종·Key를 검증해 함께 고정함. Job과 초기 Request까지 등록함.
+4. 준비 실패 시 취소와 신규 등록을 함께 롤백함. 커밋 후에만 외부 업무를 실행함.
 
 ### 3.3 중단된 Worker
 
@@ -143,13 +123,9 @@ public void executeDailyBatch() {
 
 ### 3.4 완료 Barrier
 
-수집·추출 단계에서 등록된 모든 작업이 다음 중 하나의 최종 상태에 도달해야 한다.
+후속 등록을 마감하고 001 §8의 Job·Request와 003 §8의 분석 종료를 확인함. Request의 `PENDING`·`RUNNING`·`RETRY_PENDING` 중 하나라도 남으면 통과 불가함. 정상 0건·정책 제외·최종 실패도 종료로 세되 가격 적격성은 따로 확인함. 취소된 회차는 게시 경로로 진행하지 않음.
 
-- 성공
-- 정상 데이터 없음
-- 재시도 소진으로 인한 최종 실패
-
-`PENDING`, `RUNNING`, `RETRY_WAIT` 등 비최종 상태가 남아 있거나 신규 하위 작업 등록이 계속 가능하면 Barrier를 통과하지 않는다.
+현재 Orchestrator는 Job 결과만 집계함. 미완료 Request를 검사하지 않으므로 Batch 완료만으로 이 조건을 충족했다고 볼 수 없음.
 
 선택적 PDF·기사 일부가 최종 실패했더라도 적격 가격과 Evidence로 후속 분석이 가능할 수 있다.
 
@@ -222,11 +198,16 @@ public interface InsightTargetResolver {
 
 ### 4.4 게시 대상 고정
 
-게시 대상 Key는 **가격 적격성 확인과 독립적으로** 고정한다.
+**최종 계약** — Batch 시작 시 `COLLECTION_BATCH.target_insight_keys`에 다음 필드를 모두 갖춘 JSON 객체를 저장함. 가격 적격성 확인과 독립적으로 결정함.
 
-`COLLECTION_BATCH.target_insight_keys`에 배치 영업일과 제공 어종으로 산출한 정확한 대상 집합을 저장한다.
+| 필드 | 검증 기준 |
+| --- | --- |
+| `schemaVersion` | 문자열 `insight-targets-v1`과 일치 |
+| `businessDate` | `yyyy-MM-dd` 형식의 유효한 날짜. §3.1 영업일과 일치 |
+| `speciesIds` | 시작 시 제공 대상으로 확정한 내부 정수 ID 집합과 일치. 빈 배열·중복 불가 |
+| `keys` | §4.1~2로 다시 산출한 문자열 집합과 정확히 일치. 형식 오류·중복·누락·추가·기간 불일치 거부 |
 
-초기 3개 어종 기준 대상은 6개다.
+배열을 집합으로 변환하기 전에 중복을 검사함. 어종마다 M·HM 각 1개가 필요함. 초기 3종이면 총 6개임.
 
 ```json
 {
@@ -244,11 +225,9 @@ public interface InsightTargetResolver {
 }
 ```
 
-저장된 대상 집합은 해당 배치가 종료될 때까지 변경하지 않는다.
+고정 후 구성 변경·가격 부족·생성 실패로 대상을 바꾸거나 줄이지 않음. 게시 후에도 조회 이력을 위해 객체를 보존함.
 
-가격이 부족하거나 Gemini 생성이 실패했다고 Key를 제거하면 전체 원자적 게시 계약을 위반하므로 허용하지 않는다.
-
-배치 생성 시 대상 집합을 함께 등록하는 것을 기본으로 한다. 이를 통해 수집 중 구성 변경이 발생하더라도 게시 대상이 달라지지 않는다.
+**현재 불일치** — `CollectionBatchService.tryStart()`는 `List<String>`을 JSON 문자열 배열로 직렬화함. 계획 객체는 빈 목록을 거부하지만 실제 어종·기간 선정, Key 내용·중복·완전성 검증은 미구현임. §11.4 조회를 연결하기 전에 객체 저장·역직렬화와 기존 배열의 호환·이관 필요성을 검토해야 함.
 
 ### 4.5 대상 적격성
 
@@ -259,7 +238,7 @@ public interface InsightTargetResolver {
 - 산지·도매 둘 다 존재: 적격
 - 산지·도매 모두 부재: 부적격
 
-한 Key라도 부적격이면 통합 배치 전체를 실패 처리한다.
+한 Key라도 부적격이면 통합 배치 전체를 실패 처리하고 이전 게시를 유지함. 이 판정은 목표 실행의 최종 상태 확정 전에 필요함. 현재 수집 Job 집계에는 포함되지 않음.
 
 **PRICE_ONLY는 이 가격 적격성 검사를 우회할 수 없다.**
 
@@ -404,7 +383,7 @@ public record MarketEvidence(
 2. 대상 기간의 가격 집계 완료
 3. 전체 게시 대상 Key 가격 적격성 통과
 4. 검증된 Evidence 선정 가능
-5. 대상 Key 집합 불변성 확인
+5. §4.4의 시작 시점 객체를 재검증하고 고정한 Key 전체에만 Snapshot 등록. 이 단계에서 대상 재선정 금지
 
 ### 7.2 트랜잭션
 
@@ -799,9 +778,9 @@ Work Claim, 완료 반영, 재시도 상태 변경은 각각 짧은 트랜잭션
 
 게시 시 다음을 검증한다.
 
-1. 부모 배치가 활성·게시 적격 상태인가?
+1. 부모 배치가 취소되지 않았고 §11.3의 게시 적격 실행 결과가 확정됐는가?
 2. 수집·추출 Barrier와 가격 집계가 끝났는가?
-3. `target_insight_keys`가 고정됐는가?
+3. 시작 시 고정한 `target_insight_keys`가 §4.4 검증을 통과했는가?
 4. 고정된 Key 집합과 실제 Snapshot의 Key 집합이 정확히 일치하는가?
 5. 각 Key에 Snapshot이 정확히 하나 존재하는가?
 6. 모든 Snapshot이 `GENERATED`인가?
@@ -811,6 +790,8 @@ Work Claim, 완료 반영, 재시도 상태 변경은 각각 짧은 트랜잭션
 조건 하나라도 실패하면 게시하지 않는다.
 
 ### 11.2 게시 트랜잭션
+
+아래는 목표 의사 코드임. `batch.targetInsightKeys()`는 §4.4 객체 검증 후 추출한 `keys` 집합을 뜻함.
 
 ```java
 @Transactional
@@ -853,21 +834,7 @@ Gemini API 호출은 게시 트랜잭션에 포함하지 않는다.
 
 ### 11.3 게시 상태
 
-`COLLECTION_BATCH.status`는 실행 결과를 나타내며 BE-TECH-SPEC-001·003과 BE-ERD-001의 공통 상태 어휘를 사용한다. `COMPLETED`는 실행 상태로 사용하지 않는다.
-
-```text
-COLLECTION_BATCH.status / COLLECTION_JOB.status:
-  PENDING
-  RUNNING
-  SUCCEEDED
-  PARTIAL_SUCCESS
-  FAILED
-  CANCELLED
-
-COLLECTION_BATCH.publication_status:
-  NOT_PUBLISHED
-  PUBLISHED
-```
+실행 상태는 001 §8 적용. `COMPLETED`는 사용하지 않음. `FAILED`·`CANCELED` 배치는 게시 불가함. 게시 상태는 `NOT_PUBLISHED`와 `PUBLISHED`로 구분함.
 
 실행 `status`는 수집·분석 등 배치 실행 결과를 나타내고, `publication_status`는 통합 Insight 게시 결과를 나타낸다. 모든 게시 대상의 검증과 원자적 게시가 성공하면 실행 `status`가 `SUCCEEDED`인 경우와 허용된 선택 원천 실패로 `PARTIAL_SUCCESS`인 경우 모두 `publication_status=PUBLISHED`가 될 수 있다.
 
@@ -888,6 +855,8 @@ COLLECTION_BATCH.publication_status:
 게시된 배치의 `published_at`과 manifest는 불변이며 각 Snapshot의 게시 시각은 부모 배치와 동일하게 저장한다. 이 불변 조건으로 이후 게시가 이미 반환한 기준점 안으로 들어오는 것을 방지한다.
 
 과거 데이터의 동일 게시 시각은 ID 정렬로 결정한다.
+
+아래는 목표 조회 SQL임. `->'keys'`로 객체의 배열을 꺼내 `?`로 문자열 Key의 포함 여부를 검사함. 현재 최상위 배열에는 해당 필드가 없어 SQL NULL이 되고 조회 조건을 통과하지 못함. 포함 검사만으로 전체 대상 검증을 대체할 수 없음.
 
 ```sql
 WITH anchor AS (
@@ -931,24 +900,11 @@ Snapshot이 없어도 첫 응답의 기준 ID를 후속 조회에 전달할 수 
 
 ### 12.1 COLLECTION_BATCH
 
-제안 컬럼:
+Flyway V1에 대상·게시 상태·게시 시각 컬럼이 이미 있음. 실제 타입·NULL·CHECK는 [통합 ERD §5](../erd/BE-ERD-001-통합-데이터-모델.md) 참조. 아래는 V1만으로 강제되지 않는 목표 제약임.
 
-```sql
-ALTER TABLE collection_batch
-ADD COLUMN target_insight_keys JSONB,
-ADD COLUMN publication_status VARCHAR(24)
-    NOT NULL DEFAULT 'NOT_PUBLISHED',
-ADD COLUMN published_at TIMESTAMPTZ;
-```
-
-신규 컬럼의 물리 제약:
-
-- 게시 대상이 고정된 배치는 적격한 `target_insight_keys` 필요
-- 게시 완료 배치는 `published_at` 필요
-- 미게시 배치는 `published_at`이 없어야 함
-- 게시 후 대상 Key 수정 금지
-
-기존 배치 데이터가 있는 DB의 마이그레이션에서는 기존 행 처리와 제약 도입 순서를 별도로 검토한다.
+- Batch 시작 이후 §4.4의 검증된 대상 객체 유지. 게시 후 변경 금지.
+- 게시 완료 시에만 `published_at` 필수. 미게시 시 NULL.
+- 기존 배열의 영업일·어종을 복원할 수 있는지 확인한 후 이관 여부와 제약 도입 순서 결정.
 
 ### 12.2 PRICE_INSIGHT_SNAPSHOT
 
@@ -1066,6 +1022,12 @@ public record PriceInsightResponse(
 | T25 | 과거 차트 기간 선택 | 기준점 이하 정확한 Key의 최신 게시본 조회 |
 | T26 | 첫 조회 후 배치 ID를 지정해 월간·반월 별도 조회 | 새 배치가 게시되어도 같은 publicationBatchId 상한 유지 |
 | T27 | 기준점 manifest에 Key 없음 | 기준점 이하 과거 게시 이력에서 정확한 Key 조회; 이력 없으면 파악 중 |
+| T28 | 버전·영업일 오류, 중복·누락·추가 Key | 시작 거부. 집합 변환으로 중복을 숨기지 않음 |
+| T29 | 기존 배열과 §4.4 객체 조회 | 객체의 keys에서만 정확한 문자열 Key 검출 |
+| T30 | 등록 가능 또는 재시도 대기 Request 잔존 | Job 결과만으로 Barrier 통과 금지 |
+| T31 | 시작 이후 어종 설정 변경·일부 가격 부족 | 원래 Key 전부 유지. 게시 중단 및 이전 게시 유지 |
+
+위 항목은 인수 조건임. 실제 게시·DB 검증 결과를 의미하지 않음.
 
 ### PI-09 정상 게시 후 오류 발견
 
