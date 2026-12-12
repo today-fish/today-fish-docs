@@ -36,6 +36,8 @@ Price Insight 생성·검증·원자 게시 정책은 BE-TECH-SPEC-004를 따른
 
 ## 3 전체 Mermaid ERD
 
+**논리 모델 18개**를 표시함. [V1](https://github.com/today-fish/today-fish-backend/blob/5b07ad5fc9a44836589650741e091d871dc0f4dc/src/main/resources/db/migration/V1__create_collection_execution_tables.sql)의 `collection_batch`·`collection_job`과 [V2](https://github.com/today-fish/today-fish-backend/blob/5b07ad5fc9a44836589650741e091d871dc0f4dc/src/main/resources/db/migration/V2__create_collection_request_table.sql)의 `collection_request`만 현재 물리 정의가 있음. 나머지 15개와 게시 연계는 설계 범위임. 운영 DB 적용 여부는 미확인임.
+
 Mermaid의 datetime은 논리 시각 타입이며 물리 저장은 시간대가 있는 시각으로 매핑한다. 관측일·기간은 date다. decimal의 물리 정밀도와 인덱스는 원천 범위·실제 쿼리로 확정한다. PK/FK/UK 표기 외의 복합 키·NULL·상태별 제약은 다음 절을 함께 적용한다.
 
 ```mermaid
@@ -49,7 +51,7 @@ erDiagram
         datetime created_at "최초 생성 시각"
     }
 
-    %% 001 배치와 공통 수집 및 정규화
+    %% V1 Batch와 Job, V2 Request. Source 이하 연결은 목표 관계
 
     COLLECTION_BATCH ||--o{ COLLECTION_JOB : dispatches
     COLLECTION_BATCH ||--o{ DOCUMENT_EXTRACTION_BATCH : schedules
@@ -120,8 +122,8 @@ erDiagram
 
         datetime completed_at "배치 종료 시각"
 
-        string status "PENDING RUNNING SUCCEEDED PARTIAL_SUCCESS FAILED CANCELLED"
-        jsonb target_insight_keys "배치 시작 시 고정한 게시 대상 Key 목록"
+        string status "PENDING RUNNING SUCCEEDED PARTIAL_SUCCESS FAILED CANCELED"
+        jsonb target_insight_keys "시작 시 고정한 게시 대상 객체 목표, 현재 배열"
         string publication_status "NOT_PUBLISHED PUBLISHED; 실행 상태와 독립"
         datetime published_at "전체 대상 원자 게시 시각"
 
@@ -141,7 +143,7 @@ erDiagram
 
         string dataset "수집 데이터셋"
 
-        string status "작업 상태"
+        string status "PENDING RUNNING SUCCEEDED PARTIAL_SUCCESS FAILED CANCELED"
 
         datetime scheduled_at "예정 실행 시각"
 
@@ -165,9 +167,9 @@ erDiagram
 
         string retry_policy_key "요청에 적용한 재시도 정책과 버전"
 
-        string status "요청 상태"
+        string status "PENDING RUNNING RETRY_PENDING SUCCEEDED NO_DATA FAILED_PERMANENT EXCLUDED_BY_POLICY"
 
-        int attempt_count "재시도 포함 시도 횟수"
+        int attempt_count "실행권 획득 횟수"
 
         datetime next_attempt_at "다음 재시도 시각"
 
@@ -237,7 +239,7 @@ erDiagram
         string batch_key UK "통합 배치·어종·플랫폼 멱등 키"
         bigint species_id FK "대상 어종"
         string search_platform "뉴스 검색 플랫폼"
-        string status "PENDING RUNNING SUCCEEDED PARTIAL_SUCCESS FAILED CANCELLED"
+        string status "PENDING RUNNING SUCCEEDED PARTIAL_SUCCESS FAILED CANCELED"
         int target_article_count "어종×플랫폼별 최대 15개 기사"
         datetime started_at "실행 시작 시각"
         datetime completed_at "실행 종료 시각"
@@ -258,7 +260,7 @@ erDiagram
 
         string schema_version "응답 스키마 버전"
 
-        string status "PENDING RUNNING SUCCEEDED RETRY_PENDING REVIEW FAILED_PERMANENT CANCELLED"
+        string status "PENDING RUNNING SUCCEEDED RETRY_PENDING REVIEW FAILED_PERMANENT CANCELED"
 
         int attempt_count "실행 시도 횟수"
 
@@ -507,18 +509,41 @@ erDiagram
 | -------- | ---------------------------------------------------------------------------------------------- |
 | Batch    | execution_key: 스케줄·예정 회차·실행 목적                                                      |
 | Job      | execution_key: batch_id와 유형·기관·데이터셋·범위                                              |
-| Request  | request_key: job_id와 단계·실제 요청 조건                                                      |
+| Request  | request_key: job_id와 정규화한 request_params의 해시                                                      |
 | Source   | UNIQUE(source_key, content_hash). source_key는 기관·데이터셋·실제 API 조건 또는 정규 문서 식별 |
 | Analysis | idempotency_key: 실행 소유자 유형·ID를 식별 가능한 접두부로 보존하고 Source·내용 해시·소유자·모델·프롬프트·응답 스키마를 해시 |
 | 관측     | dedupe_fingerprint: 원본 행·처리 설정·정규화 버전과 상세 내용                                  |
 | 기간가격 | input_signature: 집계 키·정책·선택한 관측 버전·정규화 버전·절사 역할                           |
 | Insight  | UNIQUE(batch_id, insight_key); content_fingerprint NULL 허용. 게시 계약은 004                  |
 
+**실행 테이블의 물리 키** — 각 `id`는 UUID PK임. Batch와 Job은 각 테이블에서 `execution_key`, Request는 `request_key` 단일 컬럼에 UNIQUE 적용. Job의 범위는 실행 키에만 포함됨. 생성 규칙은 [001 §2.2](../tech-spec/BE-TECH-SPEC-001-데이터-수집-정규화-검증.md) 참조.
+
+| 필수 FK | 별도 인덱스 | 조회 목적 |
+| --- | --- | --- |
+| `collection_job.batch_id → collection_batch.id` | `idx_collection_job_batch_id` | 회차 내 미완료 작업 확인·취소 |
+| `collection_request.job_id → collection_job.id` | `idx_collection_request_job_id` | 작업별 요청·실행 후보 탐색 |
+
+부모 하나에 자식 0개 이상 가능함. FK에 연쇄 삭제 지정 없음. V1·V2는 PK·UNIQUE 인덱스와 위 두 인덱스만 사용함. 상태·예약·만료 시각 복합 인덱스는 없음.
+
 Price Insight 스냅샷은 (batch_id, insight_key) 복합 UNIQUE를 적용한다. input_signature는 전역 UNIQUE로 두지 않는다. COLLECTION_BATCH.target_insight_keys는 실행 시작 시 고정한다.
 
 해시는 타입·숫자·날짜·NULL·정렬 규약을 고정한 표현으로 만든다. source_key 또는 independence_key 자체를 전역 UNIQUE로 만들지 않는다. 같은 원본의 여러 버전, 같은 사건의 정정 버전을 보존해야 한다. 같은 Source 버전을 재사용하면 request_id는 최초 확보 요청을 유지하며 재수집 요청의 완료는 현재 Request에 별도 기록한다.
 
 ## 5 NULL과 관계 제약
+
+### 5.1 V1·V2 물리 컬럼
+
+세 테이블 모두 `id`와 `status` 필수. ID·FK·토큰은 UUID, 시각은 TIMESTAMPTZ, 문자열은 VARCHAR(255)임. JSONB와 INTEGER는 아래에 별도 표시함. NULL 허용은 §6의 상태별 CHECK에 따라 제한됨.
+
+| 테이블 | 추가 NOT NULL | NULL 허용 |
+| --- | --- | --- |
+| Batch | `execution_key`, `scheduled_at`, `publication_status` | `started_at`, `completed_at`, `target_insight_keys`(JSONB), `published_at` |
+| Job | `batch_id`, `execution_key`, `collection_type`, `provider`, `dataset`, `scheduled_at` | `started_at`, `completed_at`, `error_code` |
+| Request | `job_id`, `request_key`, `request_params`(JSONB), `retry_policy_key`, `attempt_count`(INTEGER DEFAULT 0) | `next_attempt_at`, `lease_token`, `lease_until`, `completed_at`, `error_code` |
+
+엔티티의 필수 필드·연관관계·고유키는 위 SQL과 대응함. UUID 생성 선언과 별개로 등록 SQL에는 서비스가 만든 UUID를 전달함. 게시 상태는 DB 기본값 없이 INSERT에서 `NOT_PUBLISHED`를 지정함. `attempt_count`는 등록 시에도 0을 전달함.
+
+### 5.2 논리 모델 공통 제약
 
 | 대상                     | 규칙                                                                  |
 | ------------------------ | --------------------------------------------------------------------- |
@@ -543,21 +568,47 @@ VALIDATION_ISSUE에는 `CHECK(num_nonnulls(source_id, analysis_run_id, observati
 
 | 대상            | 상태                                                                                      |
 | --------------- | ----------------------------------------------------------------------------------------- |
-| Batch / Job     | PENDING, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED, CANCELLED                           |
+| Batch / Job     | PENDING, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED, CANCELED                           |
 | Request         | PENDING, RUNNING, SUCCEEDED, NO_DATA, RETRY_PENDING, EXCLUDED_BY_POLICY, FAILED_PERMANENT |
-| AnalysisRun     | PENDING, RUNNING, SUCCEEDED, RETRY_PENDING, REVIEW, FAILED_PERMANENT, CANCELLED           |
+| AnalysisRun     | PENDING, RUNNING, SUCCEEDED, RETRY_PENDING, REVIEW, FAILED_PERMANENT, CANCELED           |
 | 관측 검증       | VALID, REVIEW_REQUIRED, INVALID                                                           |
 | Evidence 검증   | UNREVIEWED, PASS, REVIEW, REJECTED                                                        |
 | citation_status | DIRECT, VERIFIED_CITATION, UNKNOWN                                                        |
 | 근거 연결 역할  | SUPPORTS_VALUE, EXPLAINS_CHANGE, CONTEXT                                                  |
 | 가격 입력 역할  | INCLUDED, TRIMMED_MIN, TRIMMED_MAX                                                        |
-| ExtractionBatch | PENDING, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED, CANCELLED                           |
+| ExtractionBatch | PENDING, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED, CANCELED                           |
 | Snapshot        | PENDING, RUNNING, GENERATED, PUBLISHED, FAILED                                            |
 | 게시 상태       | NOT_PUBLISHED, PUBLISHED (`COLLECTION_BATCH.publication_status`)                        |
 
-요청/분석은 배치 실행 기한 안에서 제한된 재시도를 RETRY_PENDING으로 예약한다. 배치 기한 내 완료되지 않은 재시도 작업은 해당 실행에서 최종 상태로 정리한다. 다음 일일 통합 배치가 이전 배치를 CANCELLED 처리하면 미완료 Request는 재실행하지 않고, PENDING·RUNNING·RETRY_PENDING AnalysisRun과 PENDING·RUNNING 뉴스 ExtractionBatch는 CANCELLED로 전이한다. AnalysisRun의 error_code에는 PARENT_BATCH_CANCELLED를 기록하고 lease_token·lease_until·next_attempt_at을 비워 늦은 결과와 재점유를 차단한다. 취소된 AnalysisRun 행은 재실행하지 않는다. 다음 배치는 정상 저장된 Source·Observation·Evidence와 동일 설정의 성공 분석을 재사용한다. 기존 실행이 없거나 상위 배치 취소로 이전 실행이 CANCELLED된 경우에만 새 실행 소유자의 AnalysisRun을 등록한다. REVIEW·FAILED_PERMANENT는 자동 재실행하지 않는다. PDF 실행 소유자는 현재 실행의 COLLECTION_BATCH ID이며 뉴스 실행 소유자는 새 DOCUMENT_EXTRACTION_BATCH ID다. AnalysisRun.idempotency_key는 `owner_kind:execution_owner_id:digest` 형식으로 저장하고 digest에는 source_id·content_hash·owner_kind·execution_owner_id·model_id·prompt_version·schema_version이 포함된다. 실행 소유자 접두부로 부모 배치를 검증하며 뉴스는 extraction_batch_id와 소유자 ID의 일치를 확인한다. 성공 결과 검색은 별도 저장 키를 만들지 않고 Source·내용 해시·모델·프롬프트·스키마가 같고 SUCCEEDED인 실행을 조회한다. 결과 반영은 부모 배치 상태와 현재 lease 소유권을 확인한다. Snapshot은 RUNNING에서 PENDING과 next_attempt_at으로 예약하고 시도 상한 소진 시 FAILED다. Batch/Job 종료 상태는 해당 실행 창의 요약이다.
+### 6.1 V1 Batch·Job CHECK
 
-Batch/Job 실행 상태 어휘는 PENDING, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED, CANCELLED다. `publication_status`는 실행 상태와 독립적이다. 허용된 선택 원천의 실패가 있어 실행이 PARTIAL_SUCCESS여도 필수 가격 조건과 모든 게시 검증이 충족되면 PUBLISHED가 될 수 있다. 게시 성공은 실행 상태를 SUCCEEDED로 바꾸지 않으며, 실패·취소 배치나 게시 검증이 실패한 배치는 PUBLISHED가 될 수 없다.
+상태는 위 표의 Batch / Job 값만 허용함. 두 시각이 모두 있으면 `completed_at ≥ started_at`임. Job의 `collection_type`은 `PUBLIC_API`·`PUBLICATION`·`NEWS`만 허용함. `provider`·`dataset`은 Java 열거형이며 SQL에는 값 목록 CHECK가 없음.
+
+| 상태 | started_at | completed_at |
+| --- | --- | --- |
+| PENDING | NULL | NULL |
+| RUNNING | 필수 | NULL |
+| SUCCEEDED·PARTIAL_SUCCESS·FAILED | 필수 | 필수 |
+| CANCELED | 시작 전 취소 시 NULL 가능 | 필수 |
+
+`publication_status` CHECK는 위 게시 상태 두 값만 허용함. 게시 시각 유무·실행 상태와의 조합·게시 대상 구조는 V1에서 강제하지 않음.
+
+### 6.2 V2 Request CHECK
+
+`attempt_count ≥ 0`이며 Lease 두 필드는 `lease_token`·`lease_until`임. 값 조합은 아래와 같음. Request에는 취소 상태가 없음.
+
+| 상태 | attempt_count | Lease 두 필드 | next_attempt_at | completed_at |
+| --- | --- | --- | --- | --- |
+| PENDING | 0 | NULL | NULL | NULL |
+| RUNNING | 양수 | 필수 | NULL | NULL |
+| RETRY_PENDING | 양수 | NULL | 필수 | NULL |
+| SUCCEEDED·NO_DATA·EXCLUDED_BY_POLICY·FAILED_PERMANENT | 0 이상 | NULL | NULL | 필수 |
+
+DB는 행의 값 조합만 제한함. 실행 전 제외는 0회, 실행 후 종료는 1회 이상이라는 전이 규칙과 오류 코드 필수 여부·시각 도래·토큰 일치·부모 활성 검사는 애플리케이션 책임임. `error_code`는 Job·Request 모두 NULL 허용임.
+
+### 6.3 관련 상태와 이력
+
+실행 전이·취소·기한은 001 §8~9 참조. 분석 소유자·재사용은 003 §7~8 적용. 취소 시 미완료 AnalysisRun과 활성 ExtractionBatch는 `CANCELED`로 종료하며 오류 코드는 `PARENT_BATCH_CANCELLED`를 유지함. AnalysisRun의 점유·예약 필드는 비움. Snapshot 재예약은 004의 `PENDING`과 `next_attempt_at`을 사용함.
 
 현재 검증 상태와 VALIDATION_ISSUE의 문제·해결 이력을 분리한다. 확정된 정정으로 대체된 버전은 다시 현재 적격 값으로 선택하지 않도록 상태와 사유를 기록한다. 새 미검증 후보가 실패했다는 이유로 기존 정상 값을 무효화하지 않는다.
 
@@ -575,13 +626,16 @@ input_payload는 실제 입력 관측 버전과 값·단위·기간·상태, 기
 
 입력은 등록 후 불변, 출력은 성공 결과 확정 후 불변이다. 실행 상태·시도·lease만 전이 규칙에 따라 변경한다. content_fingerprint는 사용자 표시 가격·기준 기간·비교값·관련 이슈와 의미 있는 검증 상태를 비교한다. 수집 시각·배치 ID·내부 ID만의 변화는 제외한다. fingerprint는 UNIQUE가 아니며 A→B→A도 최신 게시본과 다르면 새 버전을 만든다.
 
-게시 대상 Key는 COLLECTION_BATCH.target_insight_keys에 배치 시작 시 고정한다. 각 어종의 월간·반월 대상은 가격 데이터 유무와 무관하게 유지하며 대상 Key를 임의로 제거하지 않는다. 상세 생성 정책은 BE-TECH-SPEC-004를 따른다.
+`COLLECTION_BATCH.target_insight_keys`는 Batch 시작 시 영업일·어종·월간 및 반월 Key를 고정함. 가격 부족으로 축소하지 않음. 최종 객체와 조회 계약은 [004 §4.4·11](../tech-spec/BE-TECH-SPEC-004-Price-Insight-생성-검증-게시.md) 참조. 실행 상태와 게시 상태는 독립적임. 허용된 부분 성공도 전 대상 검증 후 게시 가능함. 실패·취소 배치는 게시할 수 없음.
 
 변경 판단은 최신 PUBLISHED와 비교한다. 같은 입력의 대기/실패 작업이 있으면 새 작업을 무한 생성하지 않고 기존 작업의 고정 입력·정책으로 재시도한다. 생성·검증 실패 시 이전 게시본을 유지하고 마지막 실제 데이터 기준시각을 보존한다. 기존 게시본이 없고 유효 가격이 없으면 파악 중으로 처리한다.
 
 게시 원자성과 조회 범위는 구분한다. `publicationBatchId`는 최신 정상 게시 배치 또는 지정한 게시 배치의 `(published_at, id)`를 기준점으로 삼는다. 기준점 이하의 정상 게시 이력에서 요청 Key를 manifest에 포함한 배치의 Snapshot을 게시 시각·배치 ID·Snapshot ID 내림차순으로 선택한다. 현재 manifest에 없는 과거 Key도 조회하되 정확한 Key의 이력이 없으면 다른 기간으로 대체하지 않는다. 후속 요청은 같은 기준 ID를 사용한다. 게시 잠금 아래 게시 시각을 단조 증가시키고 게시 시각·manifest를 보존하는 조회 불변 조건은 BE-TECH-SPEC-004 §11.4를 따른다. 정상 게시된 Snapshot은 사후 오류 발견에도 PUBLISHED와 입력·출력을 유지하며 게시 후 변경·삭제 기능을 제공하지 않는다. 전체 원자 게시와 Last Known Good는 유지한다.
 
 ## 9 JSONB와 실행 제약
+
+- `request_params` — 실제 요청 식별 조건을 담은 JSON 객체임. 서비스가 001 §8.2의 평면 Map으로 제한함. V2는 NOT NULL만 강제함.
+- `target_insight_keys` — 현재 엔티티는 `List<String>`으로 매핑해 최상위 배열을 저장함. V1 JSONB는 객체와 배열을 구분해 제한하지 않음. 004의 버전 객체와 호환되지 않아 기존 행 검토와 매핑 변경이 필요함.
 
 Source.metadata는 원천별 JSON Schema와 schema_version으로 검증한다. PDF의 제목·발행일·권한·페이지·파일 정보, 기사의 canonical URL·본문 추출기 버전, API의 실제 요청·페이지·형식과 원천 식별 정보를 보존한다. Source의 content_ref는 비공개 R2 키 또는 저장소별 명명 규칙의 응답/본문 참조다. R2 객체 테이블과 원천별 상세 테이블은 만들지 않는다.
 
