@@ -10,12 +10,13 @@
 
 한 회차의 공공 API·PDF·기사 수집을 원천별로 분리함. 한 원천의 실패로 다른 원천의 성공을 취소하지 않음. 원본 확보 성공, 관측 유효성(§7), 가격 집계 적격성(002)은 따로 판정함. 문서 분석은 003, 게시 대상과 게시 결과는 004, 물리 제약은 통합 ERD가 기준임.
 
-**실행 관리 구현 범위** — [백엔드 5b07ad5](https://github.com/today-fish/today-fish-backend/tree/5b07ad5fc9a44836589650741e091d871dc0f4dc/src/main/java/com/todayfish/backend/collection) 기준. 이후 절의 원본·정규화·검증 절차는 목표 계약임.
+**실행 관리 및 공공 API 구현 범위** — [백엔드 5b07ad5](https://github.com/today-fish/today-fish-backend/tree/5b07ad5fc9a44836589650741e091d871dc0f4dc/src/main/java/com/todayfish/backend/collection) 기준. 이후 절의 원본 영속화·정규화·관측 검증 절차는 목표 계약임.
 
 | 영역 | 현재 동작 | 남은 조건 |
 | --- | --- | --- |
 | [#4](https://github.com/today-fish/today-fish-backend/issues/4) · [PR #14](https://github.com/today-fish/today-fish-backend/pull/14) | 예정 회차 계산, Batch·Job 생성·점유·병렬 실행·집계·취소 | 운영 실행 계획·업무 실행기, 회차 교체, 종료 전 하위 작업 검사 |
 | [#5](https://github.com/today-fish/today-fish-backend/issues/5) · [PR #15](https://github.com/today-fish/today-fish-backend/pull/15) | Request 등록·점유·종료, 재시도 예약과 만료 회수 메서드 | 초기 요청 연결, 정책 판정·자동 재실행·재기동 복구 |
+| [PR #11](https://github.com/today-fish/today-fish-backend/pull/11) · [#12](https://github.com/today-fish/today-fish-backend/pull/12) · [#13](https://github.com/today-fish/today-fish-backend/pull/13) | 공통 수집 계약, aT·KMI 요청·응답 검사와 원본 전달 | 운영 실행기 연결, 실응답 확인, 원본 영속화와 관측 매핑·검증 |
 | 원본·게시 연계 | 시작 시 전달받은 Key 문자열 배열 저장 | 원본과 후속 요청의 원자 저장, 004 §4.4의 대상 선정·객체 검증·게시 |
 
 ## 2 배치와 실행 단위
@@ -121,54 +122,84 @@ CollectionScheduler.execute()
 
 ### 3.2 수집·정규화 책임
 
-| 컴포넌트 | 책임 |
-| --- | --- |
-| CollectionProcessor         | 원본·관측·근거·검증 결과의 원자 저장        |
-| PublicDataCollector         | 제공기관별 API 호출 계약                    |
-| AtCollector / KmiCollector  | aT·KMI 호출·페이지·오류 해석                |
-| PublicDataMapper            | 외부 응답을 공통 관측 후보로 변환           |
-| PublicDataValidator         | 어종·값·기간·단위·근거·중복 검사            |
-| SpeciesMappingService       | 외부 품목 코드와 내부 어종 연결             |
-| ObservationIdentityResolver | 처리 중복과 독립 관측 사건 구분             |
+`CollectorRegistry.getCollector(dataset)`은 생성 시 복사한 목록에서 `supports(dataset)`가 참인 수집기 하나를 반환함. 조회 시 0개 또는 복수면 `IllegalArgumentException`, null Dataset은 `NullPointerException`임. `Dataset.AT`와 `Dataset.KMI`의 `provider()`는 각각 `Provider.AT`와 `Provider.KMI`임.
 
-다음 코드는 구현 경계를 설명하는 Java 논리 계약이다. 외부 API DTO, 처리 명령, 영속 Entity를 구분한다. 완성된 애플리케이션 구현이나 컴파일 검증 결과는 아니다.
-
-```java
-public interface PublicDataCollector {
-    boolean supports(Dataset dataset);
-    CollectionResult collect(CollectionRequestCommand request);
-}
-
-public interface PublicDataMapper {
-    boolean supports(Dataset dataset);
-    MappingResult map(RawApiResponse response, Dataset dataset);
-}
-
-public interface PublicDataValidator {
-    ValidationResult validate(NormalizedObservationCandidate candidate);
-}
-
-public record CollectionRequestCommand(
-    UUID requestId, UUID jobId, Dataset dataset, Long speciesId,
-    LocalDate startDate, LocalDate endDate, Map<String, Object> parameters
-) {}
+```mermaid
+classDiagram
+    direction TB
+    class PublicDataCollector {
+        <<interface>>
+        supports(dataset)
+        collect(request)
+    }
+    CollectorRegistry --> PublicDataCollector : 선택
+    PublicDataCollector <|.. AtCollector
+    PublicDataCollector <|.. KmiCollector
+    AtCollector --> AtApiClient : fetchTrades
+    AtCollector --> AtResponseParser : parse
+    KmiCollector --> KmiApiClient : fetchPrices
+    KmiCollector --> KmiResponseParser : parse
 ```
 
-외부 API 응답 형식 변경과 오류 해석은 해당 Collector/Mapper가 담당한다. 공급자 응답 DTO를 Entity로 직접 저장하지 않으며, 모델 호출 없이 API를 결정적으로 매핑한다.
+- **현재** — 두 Collector와 각 Client·Parser는 `@Component`임. Registry는 일반 클래스이며 Spring Bean 등록과 §3.1 실행기 연결이 없음. Registry는 선택만 담당함. 호출자가 `collect(request)`를 실행해야 함.
+- **책임** — Collector는 요청 검증·HTTP 판정·결과 구성을 맡음. Client는 인증·전송·원본 확보, Parser는 JSON 역직렬화와 구조 검사를 맡음. Collector가 Mapper·Validator를 호출하지 않음.
+- **확장** — Provider·Dataset 관계를 정의하고 해당 Dataset만 지원하는 `PublicDataCollector` 구현체와 Client·Parser를 등록함. 수집기 목록을 Registry 생성자에 전달하고 Dataset별 단일 선택을 검사함. 정기 실행에는 `JobDefinition`과 실행 계획을 추가하고 운영 Executor에서 §8 점유 후 선택·호출하도록 연결해야 함. 신규 원천의 식별 조건·오류·후속 요청·매핑 규칙도 함께 검증함.
+
+#### 공통 입력과 출력
+
+| 모델 | 계약 |
+| --- | --- |
+| `CollectionRequestCommand` | `requestId`·`jobId`(UUID), `dataset`, `parameters` 필수. 내부 `speciesId`는 선택. 시작·종료일이 모두 있으면 시작일 ≤ 종료일. 원천별 필수 조건은 §4 적용 |
+| `RawApiResponse` | 설정한 기본 URI `endPoint`, 인증을 제외한 `requestParameters`, HTTP 계열 판별이 가능한 `statusCode`, `contentType`, 원본 `body` 필수. 헤더 누락 시 형식은 빈 문자열. 바이트는 생성·조회 시 각각 복제함 |
+| `CollectionResult` | 원본 `response`, 이번 응답의 `itemCount ≥ 0`, `followUpRequests` 목록 필수. `isNoData()`는 후속 요청 유무와 무관하게 이번 건수가 0일 때 참 |
+| `FollowUpRequestSpec` | 다음 기간과 필수 조건 Map. 양쪽 날짜가 있으면 역전 불가. ID·실행권은 포함하지 않음. 후속 등록·실행은 호출자 책임 |
+| `CollectionResponseException` | 응답 기반 실패 시 `failureType()`·`rawApiResponse()`와 메시지, 해당 시 원인을 전달함. 응답을 만들지 못한 경우는 §9.2 참조 |
+
+Map·목록은 `copyOf`로 복사함. null 키·값·요소는 허용하지 않음. 공통 명령 생성만으로 §8.2의 저장 조건까지 검증되지는 않음.
 
 ## 4 제공기관과 어종 매핑
 
-실행 계획은 품목·기간·페이지 등 결과를 구분하는 조건을 §8.2의 요청 Map에 명시해야 함. 별도 명령 필드만 채우면 서로 다른 요청이 같은 키를 사용할 수 있음.
+공공 API는 aT 정산정보와 KMI 유통정보를 사용함. KAMIS는 MVP 제외. 아래 필드는 기준 커밋에서 보내는 GET 요청임. 두 Client의 기본 연결 제한은 3초, 읽기 제한은 10초임. 응답당 10 MiB까지 허용하며 초과 시 §9.2 적용. 총 페이지·건수·실행 시간 제한은 §9.1의 후속 범위임.
 
-공공 API 대상은 aT 정산정보와 KMI 유통정보다. KAMIS는 MVP 수집 대상에서 제외한다. 아래 API 식별·필드는 기존 승인본의 참조 정보이며, 실제 배포 시 접근 권한과 현재 응답 계약을 확인한다.
+**실행기 연결 조건** — §2.2·8.2의 요청 Map에는 조회 기간·품목·시장·페이지·조회 작업 등 결과를 구분하는 값을 원천별로 빠짐없이 넣어야 함. 날짜·내부 어종을 명령의 별도 필드로만 전달하면 키에 반영되지 않음. 저장 가능한 타입으로 변환하고 재시도 시 같은 조건을 복원함. 인증값은 식별 키·저장 Map·로그에서 제외함.
 
-| 구분   | aT 정산정보               | KMI 유통정보            |
-| ------ | ------------------------- | ----------------------- |
-| API    | `/B552845/katSale/trades` | `/API/openAPI.do`       |
-| 품목   | 대·중·소분류 코드         | kdfshCode               |
-| 날짜   | trd_clcln_ymd             | creatDate               |
-| 가격   | avgprc, lwprc, hgprc 등   | pc, yr 등               |
-| 거래량 | unit_tot_qty              | 기존 확인 응답에는 없음 |
+### 4.1 aT 정산정보
+
+`Dataset.AT` · HTTPS `/B552845/katSale/trades`. 코드 3개는 공백이 아닌 문자열이어야 함.
+
+| 명령 또는 설정 | 쿼리 파라미터 | 조건 |
+| --- | --- | --- |
+| `startDate`·`endDate` | `cond[trd_clcln_ymd::EQ]` | 두 날짜 필수, 동일 정산일. `yyyy-MM-dd` |
+| `marketCode` | `cond[whsl_mrkt_cd::EQ]` | 시장 |
+| `largeCategoryCode` | `cond[gds_lclsf_cd::EQ]` | 대분류 |
+| `middleCategoryCode` | `cond[gds_mclsf_cd::EQ]` | 중분류 |
+| `pageNo` | `pageNo` | 1 이상 Integer |
+| `collection.at.page-size` | `numOfRows` | 양수, 기본 1000 |
+| 고정값 | `returnType` | `JSON` |
+| `collection.at.service-key` | `serviceKey` | URI 변수로 확장해 특수문자 인코딩. 저장용 조건에서 제외 |
+
+### 4.2 KMI 유통정보
+
+`Dataset.KMI` · `/API/openAPI.do`. 설정은 HTTP임. 실제 인증 성공·특수문자 인코딩·안전한 전송 지원 여부를 확인하기 전 운영 연동을 보류함.
+
+| 명령 또는 설정 | 쿼리 파라미터 | 조건 |
+| --- | --- | --- |
+| `startDate`·`endDate` | `startDt`·`endDt` | 두 날짜 필수. 같은 날 허용. `BASIC_ISO_DATE`로 변환(yyyyMMdd) |
+| `speciesCode` | `kdfshCode` | 공백이 아닌 외부 품목 코드 문자열 |
+| `operation` | `subAction` | `KmiApiOperation.valueOf()`로 아래 열거형 이름을 정확히 해석 |
+| `collection.kmi.service-key` | `key` | 쿼리 값으로 직접 전달. 저장용 조건에서 제외 |
+
+| operation | subAction | 의미 | MVP 정책 |
+| --- | --- | --- | --- |
+| `PRODUCTION_PRICE` | `prdlcPrice` | 산지가격 | 정기 수집 대상. 집계는 002 적용 |
+| `WHOLESALE_PRICE` | `whsalPrice` | 도매가격 | 정기 수집 대상. 집계는 002 적용 |
+| `RETAIL_PRICE` | `rtlsalPrice` | 소매가격 | 호출 기능 유지. 정기 수집·대표가격 산출 제외. 별도 분석은 승인 범위에서만 허용 |
+
+`collection.kmi.page-size`는 설정에만 있고 `KmiApiProperties`와 실제 요청에는 사용되지 않음. 허용 기간·호출량·기관 고유 오류 형식은 실응답 확인 전까지 미확정임.
+
+### 4.3 외부 품목 매핑
+
+아래는 기존 설계의 참조 코드임. 현재 수집기는 전달받은 외부 코드를 사용하며 내부 ID 변환은 미구현임. 전복의 KMI 코드 및 실제 가격 제공 가능 여부는 별도 확인이 필요함.
 
 | 내부 코드 | 어종      | aT 대/중분류 | KMI 코드 |
 | --------- | --------- | ------------ | -------- |
@@ -185,14 +216,33 @@ EXACT는 정확 대응, GROUP은 상품군 대응이다. GROUP 매핑만으로 �
 
 ## 5 원본 보존과 API 처리
 
-아래는 연동 목표임. 페이지 단위로 범위를 제한하고 원본·후속 Request·완료의 저장 경계는 §8.3을 따름.
+### 5.1 aT 페이지 처리
 
-1. 실행 범위·요청 파라미터·retry_policy_key를 고정하고 Request를 점유한다.
-2. Collector가 API를 호출하고 응답 상태·페이지·정상 0건 여부를 해석한다.
-3. 허용된 저장소에 원본 응답을 보존하고 Source의 content_ref·content_hash·실제 요청 조건을 기록한다.
-4. Mapper가 원본 행 키/JSON 경로/페이지 내 위치를 가진 관측 후보를 만든다.
-5. 가격·거래 상세와 수치를 지지하는 API Evidence를 구성한다.
-6. Validator가 공통 규칙을 검사한 뒤 관측·상세·근거·연결·이슈를 함께 저장한다.
+`AtCollector.collect()` → Dataset·정산일·조건 검사 → `AtApiClient.fetchTrades()` → HTTP 2xx 확인 → `AtResponseParser.parse()` → `validatePagination()` → 후속 조건 구성 → `CollectionResult` 반환.
+
+1. `response.header` 필수. `resultCode`가 문자열 `0`과 다르면 기관 오류임. `body`의 `pageNo ≥ 1`, `numOfRows > 0`, `totalCount ≥ 0` 확인함.
+2. 전체 건수 `totalCount`가 양수이면 `items.item` 목록 필수. 목록 크기는 페이지 크기를 넘을 수 없음. 전체 0건이면 목록 생략 또는 빈 목록 허용함.
+3. 응답 페이지 번호와 크기는 요청값과 같아야 함. 현재 목록 길이는 `min(numOfRows, max(0, totalCount - (pageNo - 1) × numOfRows))`와 일치해야 함. 불일치는 응답 오류임. 목록 내부 null을 따로 거르지 않아 건수에 포함될 위험은 검증 보류임.
+4. `pageNo × numOfRows < totalCount`이면 기간과 기존 조건을 복사하고 `pageNo`만 1 증가시킨 후속 명세 한 개를 반환함. 그 외에는 빈 목록임. 예를 들어 전체 1001건·크기 1000이면 첫 페이지는 1000건과 2페이지 조건, 둘째는 1건만 반환함. 다음 페이지를 직접 호출하지 않음.
+
+### 5.2 KMI 기간 응답
+
+`KmiCollector.collect()` → Dataset·기간·외부 코드·작업 검사 → `KmiApiClient.fetchPrices()` → HTTP 2xx 확인 → `KmiResponseParser.parse()` → 원본·`data.size()`·빈 후속 목록 반환.
+
+| 응답 | 수집 판정 |
+| --- | --- |
+| `data: []` | 정상 0건 |
+| 잘못된 JSON, data 누락·null·비배열, 배열 내 null 행 | `INVALID_RESPONSE`. 빈 결과로 바꾸지 않음 |
+| 같은 날짜의 복수 행 | 모두 건수에 포함. 병합·평균·중복 판단은 수집 단계에서 하지 않음 |
+| 행의 `pc`가 0 또는 null | 행과 원본을 유지함. null 행과 구별함. 유효성은 §7에서 판정 |
+
+### 5.3 원본 저장과 후속 처리 목표
+
+현재 Client는 본문을 바이트로 읽고 Collector는 정상 응답을 결과로, 응답 기반 실패를 예외로 전달함. DB 저장·Request 상태 변경은 하지 않음.
+
+- **정상** — 허용된 저장소에 원본을 보존하고 Source에 `content_ref`를 기록함. §8.3에 따라 Source와 후속 Request 등록, 현재 요청 완료를 원자 반영함. 후속 요청은 같은 Job 아래 별도 ID로 등록하고 기존 요청의 원본과 구분함.
+- **실패** — 응답이 있으면 HTTP 상태, 응답 형식, 인증값을 뺀 요청 조건과 본문을 실패 근거로 연결해야 함. 정상 관측으로 사용하지 않음. 응답이 없으면 오류와 시도 정보만 남김. 구체적인 실패 원본 저장은 미구현임.
+- **후속 처리** — 원본에서 관측 후보와 Evidence를 만들고 검증 결과와 함께 저장함(§6~7).
 
 content_hash는 원본 바이트 또는 규약으로 고정한 원본 표현의 SHA-256이다. source_key에는 기관·데이터셋·품목·날짜·페이지 등 실제 요청 범위를 포함한다. 서로 다른 요청의 빈 응답 해시가 같다는 이유로 출처를 하나로 합치지 않는다. URL만 같고 내용이 달라지면 새 Source 버전이다.
 
@@ -205,6 +255,17 @@ Source.metadata는 유형별 JSONB 계약을 사용한다. API에는 schema_vers
 정상 0건은 Request.NO_DATA로 기록하고, 확보한 빈 원본 응답도 재현 가능하게 보존한다. 0건을 가격 0원이나 기존 관측 삭제로 변환하지 않는다. 원본은 수집됐으나 유효 관측이 없는 경우 수집 성공과 관측 검토/무효 상태를 구분한다.
 
 ## 6 정규화 관측과 근거
+
+**현재 계약** — `PublicDataMapper.supports(dataset)`로 처리 가능 여부를 확인하고 `map(RawApiResponse, Dataset)`으로 `MappingResult`를 반환함. `candidates`는 복사한 후보 목록임. `NormalizedObservationCandidate`는 Dataset·`ObservationType`(PRICE 또는 TRADE)·상세 Map `attributes`가 필수임. 내부 어종·관측 기간·`sourceLocator`는 생성 시 필수 검사가 없음. Mapper 구현과 영속화는 후속 범위임.
+
+**매핑 목표** — 공급자 DTO를 직접 저장하지 않음. 모델 호출 없이 원본 행을 결정적으로 변환함. 아래는 현재 DTO가 읽는 필드 예시임.
+
+| 원천 | 위치·품목 확인 | 값과 조건 확인 |
+| --- | --- | --- |
+| aT | `response.body.items.item` 행 위치, `trd_clcln_ymd`, 시장·대중소분류 | `avgprc`·`totprc`와 `unit_nm`·`unit_qty`·`unit_tot_qty`의 의미를 구분함 |
+| KMI | `data` 행 위치, `creatDate`·`ccKdfshCode` | `sleTy`·`sleCode`로 가격 단계 확인. `pc` 결측을 0으로 바꾸지 않음 |
+
+설계상 `SpeciesMappingService`는 §4.3 매핑, `ObservationIdentityResolver`는 §6.1 중복·독립성 판단, `CollectionProcessor`는 §8.3 저장을 담당함. 실제 호출 연결은 미구현임.
 
 NORMALIZED_OBSERVATION은 원본·어종·유형·기간·추출 방식·위치·정규화 버전·독립성·검증 상태를 보존한다. PRICE_OBSERVATION은 원천 가격·통화·단위·통계·상품 조건과 검증된 KRW/kg 가격·환산 근거를 보존한다. TRADE_OBSERVATION은 거래량·단위·총액·시장·거래 유형을 보존한다.
 
@@ -228,11 +289,13 @@ dedupe_fingerprint는 원본 행·처리 설정·어종·유형·상세 값·nor
 
 ## 7 검증 정책
 
+`PublicDataValidator.validate(candidate)`는 `ValidationResult`로 필수 `ValidationStatus`와 복사한 `reasons` 목록을 반환하는 인터페이스임. 실제 판정·저장은 미구현임. 검토·무효 사유와 원본 위치를 연결해야 함. 수집 성공은 응답 단위, 관측 유효성은 후보 단위, 가격 집계 적격성은 [002](BE-TECH-SPEC-002-가격-데이터-모델링-및-산지-도매가격-산출.md)의 비교 조건 단위로 판단함.
+
 관측은 VALID, REVIEW_REQUIRED, INVALID로 분류한다. Evidence는 UNREVIEWED, PASS, REVIEW, REJECTED다. 구조 파싱 성공은 관측 VALID나 Evidence PASS를 뜻하지 않는다.
 
 | 검증 항목           | 처리                                               |
 | ------------------- | -------------------------------------------------- |
-| KMI pc=0            | 원본 보존, 유효 0원 가격으로 자동 처리 금지        |
+| KMI pc=0 또는 null | 원본 보존. 자동 집계 제외. 결측을 유효 0원으로 대체 금지 |
 | 같은 날짜의 복수 값 | 통계 의미와 독립성을 확인하기 전 평균·제거 금지    |
 | aT 가격·단위        | 거래 단위·규격·등급·시장·상품 조건 확인            |
 | 기간·단위 미확인    | 값 유지 또는 후보 보존, 검토 상태와 자동 집계 제외 |
@@ -241,7 +304,7 @@ dedupe_fingerprint는 원본 행·처리 설정·어종·유형·상세 값·nor
 
 현재 검증 상태와 구체적인 문제 이력은 분리한다. 기존 ObservationValidation의 역할은 각 관측/Evidence의 상태와 VALIDATION_ISSUE로 대체하며 별도 테이블을 만들지 않는다. 이슈의 source/analysis/observation/evidence FK 중 정확히 하나만 지정하고 details에 실패 위치·실제값·기대 조건을 남긴다.
 
-VALID는 기본 유효성 판정이다. 집계할 가격 단계·기준 원천·상품 조건·독립 사건·표준 단위 적격성은 002가 추가로 판단한다.
+VALID여도 서로 다른 원천·상품 조건을 임의로 혼합하지 않음. 독립 사건·표준 단위·가격 단계의 집계 적격성은 002 적용.
 
 ## 8 상태와 트랜잭션
 
@@ -339,6 +402,19 @@ DB 중복 반영 방지와 외부 호출 횟수는 별개임. 응답 후 저장 
 
 ### 9.2 후속 입력과 추적
 
+응답 기반 실패는 `CollectionResponseException`으로 전달함. Client가 본문을 제한 내에서 읽은 뒤에 Collector가 HTTP 상태를 검사함.
+
+| 발생 조건 | 호출자에게 전달되는 실패 | 원본 |
+| --- | --- | --- |
+| 필수 참조 null, 잘못된 Dataset·기간·조건 | `NullPointerException` 또는 `IllegalArgumentException` | 호출 전이라 없음 |
+| 2xx 이외 HTTP 응답 | `HTTP_ERROR`와 상태 코드 | 있음 |
+| aT 헤더 결과 코드 불일치 | `PROVIDER_ERROR`, 원인 `AtProviderException`의 `resultCode()` | 있음 |
+| JSON·구조·페이지 오류 | `INVALID_RESPONSE`와 원인 `IllegalStateException`. KMI 고유 오류 전용 판정 없음. data 구조만 유효하면 기관 오류를 놓칠 수 있음 | 있음 |
+| 연결 실패·읽기 시간 초과 | RestClient 계층 예외 전파. 세부 타입은 발생 지점에 따름 | 반환된 원본 없음 |
+| 본문 10 MiB 초과 | Client가 한 바이트 더 읽어 `IllegalStateException` 발생. HTTP 판정보다 먼저 중단 | 반환된 원본 없음 |
+
+호출자가 시도별 오류를 구분하고 §8.2의 예약·최종 실패로 연결해야 함. Collector는 재시도하지 않음. 오류별 상한·Backoff와 자동 실행은 §9.1 및 백엔드 [#5](https://github.com/today-fish/today-fish-backend/issues/5) 후속 범위임. 예외 메시지·요청 URI에 인증값이 섞일 수 있어 그대로 기록하지 않음.
+
 저장된 관측과 Evidence는 후속 가격 집계 및 Insight 생성에 활용한다. 기간가격의 재계산은 BE-TECH-SPEC-002의 입력 멱등성 정책을 따른다. Price Insight는 데이터 변경 여부와 관계없이 BE-TECH-SPEC-004의 일일 통합 배치 정책에 따라 신규 생성한다.
 
 로그에는 Batch/Job/Request/Analysis ID, 시도, 원본 해시, 오류·소요 시간을 연결한다. 원문·자격 증명은 일반 로그에 남기지 않는다. 원본·관측·근거·가격 입력·게시 스냅샷 삭제는 재현성과 FK 보존을 고려한 별도 정책을 따른다. 토큰 사용량 컬럼은 만들지 않는다.
@@ -354,6 +430,15 @@ DB 중복 반영 방지와 외부 호출 횟수는 별개임. 응답 후 저장 
 - **추가 인수 조건** — 미완료 요청이 있을 때 종료 차단, 재기동 후 예약 실행, 새 회차 교체 중 이전 응답 거부, 원본·후속 등록·완료 중 일부 실패 시 함께 롤백. 게시 대상은 004 §15 적용.
 
 ### 10.2 수집과 후속 처리
+
+**기준 커밋의 테스트 코드** — 실제 제공기관 호출 성공을 의미하지 않음.
+
+- 공통 — Dataset 미지원·중복 선택 거부, 명령 조건과 원본 바이트 복사, 현재 건수와 후속 목록 분리.
+- aT — 단일일·페이지 조건, 인증키 특수문자, 기관 오류, 페이지 번호·크기·예상 건수 불일치, 정상 0건과 마지막 페이지.
+- KMI — 작업·날짜 변환, 빈 배열과 잘못된 구조, null 행과 null 가격, 복수 행·0원 보존.
+- Client — 로컬 HTTP·모의 응답으로 HTTP 오류 원본과 10 MiB 경계 확인 대상. 실인증·응답 호환성은 별도 검증 필요.
+
+**추가 인수 조건** — aT null 행 처리 재현, KMI 인증·기간·전복 가용성 확인, 정기 실행 계획의 소매가격 제외, 원본·후속 등록 실패 시 동시 롤백 검증 필요.
 
 다음 항목은 구현 시 검증할 목표임.
 
@@ -381,3 +466,7 @@ BE-TECH-SPEC-003 V1.1, BE-TECH-SPEC-004 v0.2 및 BE-ERD-001 V1.1과 배치 취�
 ### 2026-12-13 실행 관리 보완
 
 백엔드 PR #14·15 기준 실행 경로와 목표 계약을 구분함. 실행 키·종료·Lease·취소 기준을 통합하고 게시 대상은 004 §4.4에 연결함.
+
+### 2026-12-13 공공 API 수집 보완
+
+백엔드 #6~8과 PR #11(`9d3aa8d`)·#12(`3149880`)·#13(`3cb7d2d`) 기준으로 원천별 요청·응답과 실패 계약을 정리함. 원본 저장(#9)과 정규화·검증(#10)은 후속 범위임. KMI 소매가격의 기술 지원과 MVP 사용 범위를 구분함.
