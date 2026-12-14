@@ -33,6 +33,8 @@ V1 Baseline 기준일은 2026-11-12다. 문서 승인은 구현·테스트 완�
 | 백엔드 구현     | PRD·PF → BE-ADR → BE-TECH-SPEC → BE-ERD |
 | 프론트엔드 구현 | PRD·PF·UX → FE-ADR → Design System      |
 
+처음 참여하면 [제품 요구사항](MVP/product/PRD-001-MVP-제품-요구사항.md)에서 담당 기능을 찾고 [개발 백로그](MVP/backlog/BL-001-MVP-개발-백로그.md)에서 작업 단위를 확인함. 위 순서로 기준 문서를 읽은 뒤 [GitHub 운영 가이드](governance/github/README.md)에서 Issue 연결과 PR 검증 절차를 확인함.
+
 위 순서는 탐색 경로이며 문서의 승인 우선순위를 새로 정의하지 않는다. 계약이 충돌하면 각 원본의 승인 범위·결정일·관련 근거를 대조하고, 최신 기준이 불분명하면 결정권자에게 확인한다.
 
 ## 제품 설계
@@ -53,7 +55,7 @@ V1 Baseline 기준일은 2026-11-12다. 문서 승인은 구현·테스트 완�
 
 ## 기술·디자인 문서
 
-프론트엔드·백엔드 문서 목록은 각 영역 안내에서 관리한다. API·STOMP·JWT·Snapshot 게시·테이블 제약의 상세 내용은 원본 Tech Spec과 ERD에 둔다.
+화면 작업은 [프론트엔드 안내](MVP/architecture/frontend/README.md), 실행 환경·장애 대응·기능 확장은 [백엔드 작업별 시작점](MVP/architecture/backend/README.md#작업별-시작점)에서 찾음. API·STOMP·JWT·Snapshot 게시·테이블 제약의 상세 내용은 원본 Tech Spec과 ERD에 둔다.
 
 | 문서                                     | 역할                                  |
 | ---------------------------------------- | ------------------------------------- |
@@ -82,4 +84,4 @@ PoC·리서치는 관측 결과와 한계를 기록한다. PASS·FAIL·REVIEW를
 - 요구사항·정책·구현 계약은 담당 원본 문서에서 관리하고 README에는 탐색 정보만 둔다.
 - 문서 경로와 ID를 유지하고, 문서 변경 시 관련 링크·참조·승인 상태를 확인한다.
 - 실험 결과, 미채택 대안, 기술·정책 버전과 과거 변경 이력은 문서 버전과 구분해 보존한다.
-- 저장소 운영 규칙은 [AGENTS.md](AGENTS.md), Git·PR 작성 규칙은 [CONTRIBUTING.md](.github/CONTRIBUTING.md), PR 양식은 [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)를 따른다.
+- 팀 공통 문서 작성·최신화·검증 기준은 [GH-006 §6](governance/github/GH-006-이슈-PR-생명주기-및-변경-관리.md#6-기술-문서-관리), Git·PR 작성 규칙은 [CONTRIBUTING.md](.github/CONTRIBUTING.md), PR 양식은 [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)를 따른다.
