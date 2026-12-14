@@ -250,9 +250,9 @@ public interface InsightTargetResolver {
 
 `PERIOD_PRICE`와 `PERIOD_PRICE_INPUT`은 BE-TECH-SPEC-002의 계산 결과를 사용한다.
 
-002의 기존 정책은 유지한다.
+가격 집계는 002, 홈·차트 표시는 [PD-009](../../../product/decisions/PD-009-기준가격-정의.md)를 따름.
 
-- 산지 우선, 도매 보완
+- 산지·도매 및 기준 원천별 시계열을 독립 유지함. 서로 혼합하거나 결측을 대체하지 않음. §4.5에 따라 한 유형만 적격이면 해당 유형만 분석함.
 - 실제 원/kg 기준 가격
 - 완료된 월간·반월만 입력에 사용
 - 원천·규격·등급·단위 비교 가능성 유지
@@ -382,7 +382,7 @@ public record MarketEvidence(
 1. 전체 원천 수집·추출 Barrier 종료
 2. 대상 기간의 가격 집계 완료
 3. 전체 게시 대상 Key 가격 적격성 통과
-4. 검증된 Evidence 선정 가능
+4. 가격 산출에 사용한 관측마다 수치를 뒷받침하는 `SUPPORTS_VALUE` 확인(001 §6, 003 §6.3). 적격 시장 근거가 0건이어도 등록 가능함(§9.2).
 5. §4.4의 시작 시점 객체를 재검증하고 고정한 Key 전체에만 Snapshot 등록. 이 단계에서 대상 재선정 금지
 
 ### 7.2 트랜잭션
@@ -655,11 +655,12 @@ Price Insight의 목적은 인과관계를 확정하는 것이 아니라 **가�
 
 **정상 PRICE_ONLY 조건**
 
-- 현재 기간의 적격 가격 존재
-- 적격 Evidence가 없거나
-- Gemini가 정상적으로 분석한 결과 관련 시장 이슈가 없음
+§7.1을 충족하고 다음 중 하나에 해당해야 함.
 
-Evidence가 처음부터 없으면 Gemini 호출을 생략할 수 있다.
+- 시장 근거 선정이 정상 종료됐으나 적격 시장 Evidence가 0건임. Gemini 호출 생략함.
+- Gemini 분석 결과 관련 시장 이슈가 없고 출력 검증을 통과함.
+
+데이터 처리 실패를 시장 근거 0건으로 간주하지 않음. 실패 처리는 §9.3~9.4를 따름.
 
 ```java
 public enum InsightContentType {
@@ -926,7 +927,9 @@ ON price_insight_snapshot(input_signature);
 
 PDF 원본별 분석 흐름은 기존 구조를 유지한다.
 
-뉴스 Batch의 `input_manifest`, 모델·프롬프트·스키마 버전, `response_ref`, 상태·lease·재시도 정책은 003에 정의한다.
+- `DOCUMENT_EXTRACTION_BATCH`는 어종·검색 플랫폼별 기사 묶음과 처리 상태를 관리함.
+- `DOCUMENT_ANALYSIS_RUN`은 기사별 `model_id`, `prompt_version`, `schema_version`, 실행권·재시도 정보, `response_ref`, `error_code`를 관리함.
+- 상위 배치 취소 시 003 §8.2에 따라 취소 대상 묶음과 실행을 `CANCELED`로 전환함. `PARENT_BATCH_CANCELLED`는 취소된 실행의 `DOCUMENT_ANALYSIS_RUN.error_code`에만 기록함.
 
 ### 12.4 EVIDENCE
 
@@ -1004,7 +1007,7 @@ public record PriceInsightResponse(
 | T07 | 산지가격만 존재                       | Insight 생성 가능                               |
 | T08 | 도매가격만 존재                       | Insight 생성 가능                               |
 | T09 | 산지·도매 모두 부재                   | 전체 게시 실패                                  |
-| T10 | Evidence 0개                          | 정상 PRICE_ONLY                                 |
+| T10 | 수치 근거 충족, 적격 시장 근거 0건    | Gemini 호출 없이 정상 PRICE_ONLY                |
 | T11 | Gemini가 관련 Issue 0개 반환          | 검증 통과 시 PRICE_ONLY                         |
 | T12 | 존재하지 않는 Evidence ID             | 검증 실패                                       |
 | T13 | JSON Schema 오류                      | 재시도                                          |

@@ -48,7 +48,7 @@ JWT는 **서명형 토큰(JWS)**을 전제로 한다. 일반적인 JWS의 Header
 | 쿠키 삭제·변조         | 삭제: 새 사용자 생성 / 변조: 401 거부                                  |
 | IP 기반 Rate Limiting  | MVP 미도입; 필요 시 백엔드에서 재검토                                  |
 
-쿠키의 `Domain`, `Path` 및 Cross-Origin 요청의 `credentials`·CORS 설정은 실제 배포 도메인에 맞춰 결정한다. `SameSite=Lax`만으로 모든 CSRF 위험을 막는다고 가정하지 않는다.
+BE-TECH-SPEC-005 §3.3에 따라 `__Host-fish_auth`는 `Path=/`로 고정하고 `Domain`은 지정하지 않음. 실제 배포 Origin에서 CORS·`credentials` 설정과 브라우저의 쿠키 전송 여부를 구현 시 검증함. `SameSite=Lax`만으로 모든 CSRF 위험을 막는다고 가정하지 않는다.
 
 최초 채팅 진입 시 여러 탭의 동시 발급에 따른 중복 ID·응답 경합도 구현 시 검증한다. 초기 경쟁에서 각 탭에 다른 ID가 발급되는 예외는 005가 허용하지만, PF-005의 품목별 참여자 세션 공유와 연결되는 서로 다른 사용자 ID는 별도 참여자로 처리할 수 있다.
 
